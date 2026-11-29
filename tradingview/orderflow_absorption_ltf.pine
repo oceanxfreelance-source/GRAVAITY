@@ -78,7 +78,7 @@ var array<Zone> zones = array.new<Zone>()
 var array<Npoc> npocs = array.new<Npoc>()
 
 fmtVol(float v) =>
-    v >= 1e6 ? str.tostring(v / 1e6, "#.#") + "M" : v >= 1e4 ? str.tostring(v / 1e3, "#.#") + "K" : str.tostring(v, "#")
+    v >= 1e6 ? str.tostring(v / 1e6, "#.#") + "M" : v >= 1e3 ? str.tostring(v / 1e3, "#.#") + "K" : str.tostring(v, "#")
 
 addZone(float bot, float top, bool bull, int cnt, float vol) =>
     col = bull ? cBull : cBear
