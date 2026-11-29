@@ -1,0 +1,382 @@
+//@version=6
+// ============================================================================
+//  Order Flow Absorption & Imbalance
+//
+//  Footprint-based order flow tool in the style of ATAS / NinjaTrader:
+//  - Stacked imbalance zones: N or more consecutive footprint rows with a
+//    diagonal buy (green) or sell (red) imbalance. Drawn as zones that
+//    extend right until price closes through them. Label "Nx | V" =
+//    N stacked rows, V = imbalanced volume.
+//  - Absorption bubbles: heavy aggressive selling at a swing low that fails
+//    to push price lower (red bubble = sellers absorbed -> BUY), or heavy
+//    aggressive buying at a swing high that fails (green bubble -> SELL).
+//    The number is the volume traded in the extreme rows.
+//  - Signals: BUY / SELL on the absorption bar close (optionally only near an
+//    imbalance zone), stop beyond the absorption, target = next opposite
+//    zone (or a fixed R multiple).
+//  - Session volume profile (buy / sell split) on the right and naked POC
+//    lines of previous sessions (orange).
+//  - Win / loss counter of every signal, so the win rate shown is real.
+//
+//  REQUIREMENTS
+//  - request.footprint() needs a TradingView Premium or Ultimate plan.
+//  - Order flow needs real exchange volume: use futures (gold: COMEX GC1! or
+//    MGC1!, Nasdaq: NQ1! / MNQ1!). CFD symbols such as XAUUSD only have tick
+//    volume, so buy / sell split and imbalances are much less reliable.
+//  - Signals are only final when the bar closes (no repainting after close).
+// ============================================================================
+indicator("Order Flow Absorption & Imbalance", shorttitle = "OF-Absorb", overlay = true,
+     max_boxes_count = 500, max_labels_count = 500, max_lines_count = 300)
+
+// ── Inputs ──────────────────────────────────────────────────────────────────
+grpF = "Footprint"
+ticksPerRow = input.int(10, "Ticks per Row", minval = 1, group = grpF, tooltip = "Row height = ticks x minimum tick. GC/MGC (0.10 tick): 10 = 1.00 USD. NQ (0.25 tick): 4 = 1 point. XAUUSD (0.01 tick): 50 = 0.50 USD.")
+imbPct      = input.float(300, "Imbalance %", minval = 100, step = 50, group = grpF, tooltip = "Diagonal comparison: 300 = buy volume is 3x the sell volume of the row below (and vice versa).")
+
+grpZ = "Stacked Imbalance Zones"
+showZones     = input.bool(true, "Show Zones", group = grpZ)
+stackMin      = input.int(3, "Min Stacked Rows", minval = 2, group = grpZ)
+maxZones      = input.int(30, "Max Zones Kept", minval = 1, maxval = 100, group = grpZ)
+extendBars    = input.int(15, "Extend Right (bars)", minval = 1, maxval = 300, group = grpZ)
+keepMitigated = input.bool(false, "Keep Broken Zones (faded)", group = grpZ)
+
+grpA = "Absorption"
+absRows  = input.int(2, "Rows at the Extreme", minval = 1, maxval = 10, group = grpA)
+absMult  = input.float(3.0, "Volume vs Average Row (x)", minval = 1, step = 0.5, group = grpA)
+swingLen = input.int(10, "Swing Lookback (bars)", minval = 2, group = grpA)
+closePos = input.float(0.5, "Close Away From Extreme (0-1)", minval = 0, maxval = 1, step = 0.05, group = grpA, tooltip = "0.5 = a buy needs the close in the upper half of the bar.")
+
+grpS = "Signals & Trade Plan"
+needZone     = input.bool(false, "Require Imbalance Zone Nearby", group = grpS, tooltip = "On: only trade absorption at a matching stacked imbalance zone (fewer, stronger signals).")
+zoneTolTicks = input.int(20, "Zone Distance (ticks)", minval = 0, group = grpS)
+slBufTicks   = input.int(10, "Stop Beyond Absorption (ticks)", minval = 0, group = grpS)
+minRR        = input.float(1.0, "Min R to Use Zone Target", minval = 0.1, step = 0.1, group = grpS)
+rrFallback   = input.float(1.5, "Target R if No Zone", minval = 0.5, step = 0.1, group = grpS)
+showPlan     = input.bool(true, "Draw Entry / SL / TP", group = grpS)
+
+grpP = "Volume Profile"
+showProfile = input.bool(true, "Show Session Profile", group = grpP)
+profRows    = input.int(60, "Profile Rows", minval = 10, maxval = 150, group = grpP)
+profWidth   = input.int(30, "Profile Width (bars)", minval = 5, maxval = 200, group = grpP)
+profOffset  = input.int(20, "Offset From Price (bars)", minval = 0, maxval = 200, group = grpP)
+showNpoc    = input.bool(true, "Naked POC of Previous Sessions", group = grpP)
+maxNpoc     = input.int(5, "Max Naked POCs", minval = 1, maxval = 20, group = grpP)
+
+grpV = "Visuals"
+showStats = input.bool(true, "Show Stats Panel", group = grpV)
+cBull = input.color(#26a69a, "Buy Color", group = grpV)
+cBear = input.color(#ef5350, "Sell Color", group = grpV)
+cPoc  = input.color(#ff9800, "POC Color", group = grpV)
+
+// ── Helpers ─────────────────────────────────────────────────────────────────
+type Zone
+    box   bx
+    float top
+    float bot
+    bool  bull
+    bool  active
+
+type Npoc
+    line  ln
+    float px
+    bool  live
+
+var array<Zone> zones = array.new<Zone>()
+var array<Npoc> npocs = array.new<Npoc>()
+
+fmtVol(float v) =>
+    v >= 1e6 ? str.tostring(v / 1e6, "#.#") + "M" : v >= 1e4 ? str.tostring(v / 1e3, "#.#") + "K" : str.tostring(v, "#")
+
+addZone(float bot, float top, bool bull, int cnt, float vol) =>
+    col = bull ? cBull : cBear
+    b = box.new(bar_index, top, bar_index + extendBars, bot, border_color = color.new(col, 40), bgcolor = color.new(col, 82),
+         text = str.tostring(cnt) + "x | " + fmtVol(vol), text_size = size.small, text_color = color.new(color.white, 15),
+         text_halign = text.align_right, text_valign = text.align_center)
+    zones.push(Zone.new(b, top, bot, bull, true))
+    if zones.size() > maxZones
+        old = zones.shift()
+        old.bx.delete()
+
+nearZone(bool bull, float px) =>
+    bool ok = false
+    tol = zoneTolTicks * syminfo.mintick
+    for z in zones
+        if z.active and z.bull == bull and px <= z.top + tol and px >= z.bot - tol
+            ok := true
+    ok
+
+nextTarget(bool bull, float px) =>
+    float best = na
+    for z in zones
+        if z.active and z.bull != bull
+            lvl = bull ? z.bot : z.top
+            if bull and lvl > px and (na(best) or lvl < best)
+                best := lvl
+            if not bull and lvl < px and (na(best) or lvl > best)
+                best := lvl
+    best
+
+// ── Footprint (one request per script) ──────────────────────────────────────
+footprint fp = request.footprint(ticksPerRow, 70, imbPct)
+hasFp = not na(fp)
+
+// ── Update existing zones (before new ones are added) ───────────────────────
+if zones.size() > 0 and barstate.isconfirmed
+    for i = zones.size() - 1 to 0
+        z = zones.get(i)
+        if z.active
+            broken = z.bull ? close < z.bot : close > z.top
+            if broken
+                z.active := false
+                if keepMitigated
+                    z.bx.set_right(bar_index)
+                    z.bx.set_bgcolor(color.new(color.gray, 90))
+                    z.bx.set_border_color(color.new(color.gray, 70))
+                    z.bx.set_text_color(color.new(color.gray, 50))
+                else
+                    z.bx.delete()
+                    zones.remove(i)
+            else
+                z.bx.set_right(bar_index + extendBars)
+
+// ── Read this bar's footprint ───────────────────────────────────────────────
+var float avgRowVol = na
+float barRowVol = na
+float lowVol   = 0.0
+float lowSell  = 0.0
+float lowBuy   = 0.0
+float highVol  = 0.0
+float highSell = 0.0
+float highBuy  = 0.0
+int kRows = 0
+
+if hasFp
+    array<volume_row> rws = fp.rows()
+    int n = rws.size()
+    if n > 0
+        barRowVol := fp.total_volume() / n
+        kRows := math.min(absRows, n)
+        for i = 0 to kRows - 1
+            rl = rws.get(i)
+            lowVol  += rl.total_volume()
+            lowSell += rl.sell_volume()
+            lowBuy  += rl.buy_volume()
+            rh = rws.get(n - 1 - i)
+            highVol  += rh.total_volume()
+            highSell += rh.sell_volume()
+            highBuy  += rh.buy_volume()
+
+        // Stacked imbalances (rows are sorted by ascending price)
+        if showZones and barstate.isconfirmed
+            int   runB = 0
+            int   runS = 0
+            float vB   = 0.0
+            float vS   = 0.0
+            float botB = na
+            float topB = na
+            float botS = na
+            float topS = na
+            for i = 0 to n
+                bool bi = false
+                bool si = false
+                if i < n
+                    r = rws.get(i)
+                    bi := r.has_buy_imbalance()
+                    si := r.has_sell_imbalance()
+                    if bi
+                        if runB == 0
+                            botB := r.down_price()
+                        runB += 1
+                        vB += r.buy_volume()
+                        topB := r.up_price()
+                    if si
+                        if runS == 0
+                            botS := r.down_price()
+                        runS += 1
+                        vS += r.sell_volume()
+                        topS := r.up_price()
+                if not bi
+                    if runB >= stackMin
+                        addZone(botB, topB, true, runB, vB)
+                    runB := 0
+                    vB := 0.0
+                if not si
+                    if runS >= stackMin
+                        addZone(botS, topS, false, runS, vS)
+                    runS := 0
+                    vS := 0.0
+
+// ── Absorption ──────────────────────────────────────────────────────────────
+swingLow  = low <= ta.lowest(low, swingLen)
+swingHigh = high >= ta.highest(high, swingLen)
+rng = high - low
+absBase = nz(avgRowVol) * absMult
+
+// Sellers hit the low hard (sell > buy, big volume) but the bar closes up
+bullAbs = hasFp and barstate.isconfirmed and kRows > 0 and not na(avgRowVol) and swingLow and rng > 0 and
+     lowVol / kRows >= absBase and lowSell > lowBuy and close >= low + rng * closePos
+// Buyers lift the high hard but the bar closes down
+bearAbs = hasFp and barstate.isconfirmed and kRows > 0 and not na(avgRowVol) and swingHigh and rng > 0 and
+     highVol / kRows >= absBase and highBuy > highSell and close <= high - rng * closePos
+
+bubbleSize(float v) =>
+    ratio = v / kRows / math.max(nz(avgRowVol), 1e-10)
+    ratio >= absMult * 2 ? size.large : ratio >= absMult * 1.4 ? size.normal : size.small
+
+if bullAbs
+    label.new(bar_index, low, fmtVol(lowVol), style = label.style_circle, color = color.new(cBear, 45),
+         textcolor = color.white, size = bubbleSize(lowVol))
+if bearAbs
+    label.new(bar_index, high, fmtVol(highVol), style = label.style_circle, color = color.new(cBull, 45),
+         textcolor = color.white, size = bubbleSize(highVol))
+
+// Running average volume per footprint row (updated after the check above)
+if barstate.isconfirmed and not na(barRowVol)
+    avgRowVol := na(avgRowVol) ? barRowVol : avgRowVol + (barRowVol - avgRowVol) * 2.0 / 51.0
+
+// ── Signals, trade plan and real win / loss tracking ────────────────────────
+buySig  = bullAbs and (not needZone or nearZone(true, low))
+sellSig = bearAbs and (not needZone or nearZone(false, high))
+
+var int   tDir = 0
+var float tEntry = na
+var float tSl = na
+var float tTp = na
+var int   wins = 0
+var int   losses = 0
+
+// Resolve the open signal on the bars after entry (stop first if both hit)
+if tDir != 0 and barstate.isconfirmed
+    hitSl = tDir == 1 ? low <= tSl : high >= tSl
+    hitTp = tDir == 1 ? high >= tTp : low <= tTp
+    if hitSl or hitTp
+        win = not hitSl
+        wins   += win ? 1 : 0
+        losses += win ? 0 : 1
+        label.new(bar_index, win == (tDir == 1) ? high : low, win ? "TP" : "SL",
+             style = win == (tDir == 1) ? label.style_label_down : label.style_label_up,
+             color = win ? cBull : cBear, textcolor = color.white, size = size.tiny)
+        tDir := 0
+
+drawPlan(bool isLong) =>
+    x2 = bar_index + extendBars
+    line.new(bar_index, tEntry, x2, tEntry, color = color.gray, width = 1)
+    line.new(bar_index, tSl, x2, tSl, color = cBear, width = 2)
+    line.new(bar_index, tTp, x2, tTp, color = cBull, width = 2)
+    label.new(x2, tEntry, (isLong ? "BUY " : "SELL ") + str.tostring(tEntry, format.mintick), style = label.style_label_left, color = color.gray, textcolor = color.white, size = size.small)
+    label.new(x2, tSl, "SL " + str.tostring(tSl, format.mintick) + "  (" + str.tostring(math.abs(tEntry - tSl), format.mintick) + ")", style = label.style_label_left, color = cBear, textcolor = color.white, size = size.small)
+    label.new(x2, tTp, "TP " + str.tostring(tTp, format.mintick) + "  (" + str.tostring(math.abs(tTp - tEntry), format.mintick) + ")", style = label.style_label_left, color = cBull, textcolor = color.white, size = size.small)
+
+if tDir == 0 and (buySig or sellSig)
+    isLong = buySig
+    tDir   := isLong ? 1 : -1
+    tEntry := close
+    tSl    := isLong ? low - slBufTicks * syminfo.mintick : high + slBufTicks * syminfo.mintick
+    risk = math.abs(tEntry - tSl)
+    zt = nextTarget(isLong, close)
+    zoneOk = not na(zt) and math.abs(zt - tEntry) >= minRR * risk
+    tTp := zoneOk ? zt : tEntry + (isLong ? 1 : -1) * rrFallback * risk
+    if showPlan
+        drawPlan(isLong)
+    alert((isLong ? "BUY " : "SELL ") + syminfo.ticker + " absorption @ " + str.tostring(tEntry, format.mintick) +
+         " | SL " + str.tostring(tSl, format.mintick) + " | TP " + str.tostring(tTp, format.mintick), alert.freq_once_per_bar_close)
+
+plotshape(buySig, "Buy", shape.triangleup, location.belowbar, cBull, size = size.tiny)
+plotshape(sellSig, "Sell", shape.triangledown, location.abovebar, cBear, size = size.tiny)
+alertcondition(buySig, "Absorption BUY", "Order flow absorption BUY on {{ticker}}")
+alertcondition(sellSig, "Absorption SELL", "Order flow absorption SELL on {{ticker}}")
+
+// ── Session volume profile and naked POCs ───────────────────────────────────
+var map<float, float> mBuy  = map.new<float, float>()
+var map<float, float> mSell = map.new<float, float>()
+var int lastReset = -1
+
+if timeframe.change("D") and bar_index != lastReset
+    lastReset := bar_index
+    // POC of the session that just ended becomes a naked POC line
+    if showNpoc and mBuy.size() > 0
+        float pocPx = na
+        float pocV = -1.0
+        for k in mBuy.keys()
+            t = nz(mBuy.get(k)) + nz(mSell.get(k))
+            if t > pocV
+                pocV := t
+                pocPx := k + ticksPerRow * syminfo.mintick / 2
+        npocs.push(Npoc.new(line.new(bar_index, pocPx, bar_index + extendBars, pocPx, color = cPoc, width = 2), pocPx, true))
+        if npocs.size() > maxNpoc
+            o = npocs.shift()
+            o.ln.delete()
+    mBuy.clear()
+    mSell.clear()
+
+if barstate.isconfirmed
+    for p in npocs
+        if p.live
+            if low <= p.px and high >= p.px
+                p.live := false
+                p.ln.set_x2(bar_index)
+            else
+                p.ln.set_x2(bar_index + extendBars)
+
+if hasFp and barstate.isconfirmed
+    for r in fp.rows()
+        key = r.down_price()
+        mBuy.put(key, nz(mBuy.get(key)) + r.buy_volume())
+        mSell.put(key, nz(mSell.get(key)) + r.sell_volume())
+
+var array<box> profBoxes = array.new<box>()
+if showProfile and barstate.islast
+    for b in profBoxes
+        b.delete()
+    profBoxes.clear()
+    keys = mBuy.keys()
+    if keys.size() > 0
+        rowSize = ticksPerRow * syminfo.mintick
+        lo = keys.min()
+        hi = keys.max() + rowSize
+        binH = math.max((hi - lo) / profRows, rowSize)
+        nb = math.max(1, int(math.ceil((hi - lo) / binH)))
+        aB = array.new_float(nb, 0.0)
+        aS = array.new_float(nb, 0.0)
+        for k in keys
+            idx = math.min(int((k - lo) / binH), nb - 1)
+            aB.set(idx, aB.get(idx) + nz(mBuy.get(k)))
+            aS.set(idx, aS.get(idx) + nz(mSell.get(k)))
+        float maxT = 0.0
+        int pocIdx = 0
+        for i = 0 to nb - 1
+            t = aB.get(i) + aS.get(i)
+            if t > maxT
+                maxT := t
+                pocIdx := i
+        x0 = bar_index + profOffset
+        if maxT > 0
+            for i = 0 to nb - 1
+                t = aB.get(i) + aS.get(i)
+                if t > 0
+                    w  = math.max(1, int(math.round(t / maxT * profWidth)))
+                    wb = int(math.round(w * aB.get(i) / t))
+                    y1 = lo + i * binH
+                    y2 = y1 + binH
+                    tr = i == pocIdx ? 15 : 55
+                    if wb > 0
+                        profBoxes.push(box.new(x0, y2, x0 + wb, y1, border_color = color.new(cBull, 100), bgcolor = color.new(cBull, tr)))
+                    if w - wb > 0
+                        profBoxes.push(box.new(x0 + wb, y2, x0 + w, y1, border_color = color.new(cBear, 100), bgcolor = color.new(cBear, tr)))
+
+// ── Stats panel ─────────────────────────────────────────────────────────────
+var table dash = table.new(position.top_right, 2, 5, bgcolor = color.new(color.black, 25), border_width = 1)
+if showStats and barstate.islast
+    closed = wins + losses
+    wr = closed > 0 ? float(wins) / closed * 100 : 0.0
+    table.cell(dash, 0, 0, "Order Flow Absorption", text_color = color.white, text_size = size.small)
+    table.cell(dash, 1, 0, "", text_color = color.white)
+    table.merge_cells(dash, 0, 0, 1, 0)
+    table.cell(dash, 0, 1, "Signals closed", text_color = color.white, text_size = size.small)
+    table.cell(dash, 1, 1, str.tostring(closed) + (tDir != 0 ? " (+1 open)" : ""), text_color = color.white, text_size = size.small)
+    table.cell(dash, 0, 2, "Wins / Losses", text_color = color.white, text_size = size.small)
+    table.cell(dash, 1, 2, str.tostring(wins) + " / " + str.tostring(losses), text_color = color.white, text_size = size.small)
+    table.cell(dash, 0, 3, "Win rate", text_color = color.white, text_size = size.small)
+    table.cell(dash, 1, 3, str.tostring(wr, "#.0") + "%", text_color = wr >= 60 ? cBull : wr >= 45 ? color.yellow : cBear, text_size = size.small)
+    table.cell(dash, 0, 4, "Footprint data", text_color = color.white, text_size = size.small)
+    table.cell(dash, 1, 4, hasFp ? "OK" : "NONE - needs Premium/Ultimate + volume", text_color = hasFp ? cBull : cBear, text_size = size.small)
