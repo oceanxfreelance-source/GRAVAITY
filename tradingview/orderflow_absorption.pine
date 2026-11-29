@@ -267,8 +267,12 @@ drawPlan(bool isLong) =>
     label.new(x2, tSl, "SL " + str.tostring(tSl, format.mintick) + "  (" + str.tostring(math.abs(tEntry - tSl), format.mintick) + ")", style = label.style_label_left, color = cBear, textcolor = color.white, size = size.small)
     label.new(x2, tTp, "TP " + str.tostring(tTp, format.mintick) + "  (" + str.tostring(math.abs(tTp - tEntry), format.mintick) + ")", style = label.style_label_left, color = cBull, textcolor = color.white, size = size.small)
 
+bool newBuy  = false
+bool newSell = false
 if tDir == 0 and (buySig or sellSig)
     isLong = buySig
+    newBuy  := isLong
+    newSell := not isLong
     tDir   := isLong ? 1 : -1
     tEntry := close
     tSl    := isLong ? low - slBufTicks * syminfo.mintick : high + slBufTicks * syminfo.mintick
@@ -281,10 +285,11 @@ if tDir == 0 and (buySig or sellSig)
     alert((isLong ? "BUY " : "SELL ") + syminfo.ticker + " absorption @ " + str.tostring(tEntry, format.mintick) +
          " | SL " + str.tostring(tSl, format.mintick) + " | TP " + str.tostring(tTp, format.mintick), alert.freq_once_per_bar_close)
 
-plotshape(buySig, "Buy", shape.triangleup, location.belowbar, cBull, size = size.tiny)
-plotshape(sellSig, "Sell", shape.triangledown, location.abovebar, cBear, size = size.tiny)
-alertcondition(buySig, "Absorption BUY", "Order flow absorption BUY on {{ticker}}")
-alertcondition(sellSig, "Absorption SELL", "Order flow absorption SELL on {{ticker}}")
+// Big BUY / SELL tags only when a trade is actually opened (one at a time)
+plotshape(newBuy, "BUY", shape.labelup, location.belowbar, cBull, text = "BUY", textcolor = color.white, size = size.normal)
+plotshape(newSell, "SELL", shape.labeldown, location.abovebar, cBear, text = "SELL", textcolor = color.white, size = size.normal)
+alertcondition(newBuy, "Absorption BUY", "Order flow absorption BUY on {{ticker}}")
+alertcondition(newSell, "Absorption SELL", "Order flow absorption SELL on {{ticker}}")
 
 // ── Session volume profile and naked POCs ───────────────────────────────────
 var map<float, float> mBuy  = map.new<float, float>()
