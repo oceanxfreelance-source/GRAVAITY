@@ -117,7 +117,7 @@ nextTarget(bool bull, float px) =>
     best
 
 // ── Footprint (one request per script) ──────────────────────────────────────
-footprint fp = request.footprint(ticksPerRow, 70, imbPct)
+fp = request.footprint(ticksPerRow, 70, imbPct)
 hasFp = not na(fp)
 
 // ── Update existing zones (before new ones are added) ───────────────────────
@@ -151,7 +151,7 @@ float highBuy  = 0.0
 int kRows = 0
 
 if hasFp
-    array<volume_row> rws = fp.rows()
+    rws = fp.rows()
     int n = rws.size()
     if n > 0
         barRowVol := fp.total_volume() / n
