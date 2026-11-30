@@ -54,9 +54,10 @@ grpV = "Visuals"
 showStats = input.bool(true, "Show Stats Panel", group = grpV)
 
 grpB = "Volume Bubbles (cluster search)"
-showClusters  = input.bool(true, "Show Volume Bubbles", group = grpB, tooltip = "Bubble at the busiest price of a candle when it traded far more than normal, like ATAS cluster search. Green = more buying, red = more selling.")
+showClusters  = input.bool(true, "Show Volume Bubbles", group = grpB, tooltip = "Grey bubble at the busiest price of a candle when it traded far more than normal. Information only, not a signal.")
 clusterMult   = input.float(2.5, "Bubble When Row Volume > Average x", minval = 1, step = 0.5, group = grpB)
 clusterSwing  = input.bool(true, "Only at Swing Highs / Lows", group = grpB)
+cCluster      = input.color(#78909c, "Volume Bubble Color", group = grpB, tooltip = "Grey on purpose: these only show big volume. Only red (at a low) and green (at a high) bubbles are trade signals.")
 cBull = input.color(#26a69a, "Buy Color", group = grpV)
 cBear = input.color(#ef5350, "Sell Color", group = grpV)
 cPoc  = input.color(#ff9800, "POC Color", group = grpV)
@@ -266,9 +267,8 @@ if showClusters and hasFp and barstate.isconfirmed and not na(avgRowVol) and not
     ratioC = mVol / math.max(avgRowVol, 1e-10)
     swingOk = not clusterSwing or swingLow or swingHigh
     if ratioC >= clusterMult and swingOk
-        buyDom = rowsBuy.get(mIdx) >= rowsSell.get(mIdx)
         label.new(bar_index, low + (mIdx + 0.5) * rowH, fmtVol(mVol), style = label.style_circle,
-             color = color.new(buyDom ? cBull : cBear, 55), textcolor = color.white,
+             color = color.new(cCluster, 55), textcolor = color.white,
              size = ratioC >= clusterMult * 2.5 ? size.large : ratioC >= clusterMult * 1.5 ? size.normal : size.small)
 
 // Running average volume per footprint row (updated after the check above)
